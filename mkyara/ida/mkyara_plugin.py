@@ -1,7 +1,10 @@
 from __future__ import print_function
 import idaapi
-import idc
-import idautils
+import ida_kernwin
+import ida_bytes
+import ida_idaapi
+import ida_nalt
+import ida_ida
 
 from mkyara import (
     YaraGenerator,
@@ -21,32 +24,33 @@ INSTRUCTION_SET_MAPPING = {
 
 
 def get_input_file_hash():
-    return idautils.GetInputFileMD5()
+    return ida_nalt.retrieve_input_file_md5()
 
 
 def get_selection():
-    start = idc.read_selection_start()
-    end = idc.read_selection_end()
-    if idaapi.BADADDR in (start, end):
-        ea = idc.here()
-        start = idaapi.get_item_head(ea)
-        end = idaapi.get_item_end(ea)
+    selection, start, end = ida_kernwin.read_range_selection(None)
+    if not selection:
+        ea = ida_kernwin.get_screen_ea()
+        start = ida_bytes.get_item_head(ea)
+        end = ida_bytes.get_item_end(ea)
+        if start == idaapi.BADADDR or end == idaapi.BADADDR:
+            raise RuntimeError("Unable to determine selection or cursor position")
     return start, end
 
 
-def get_inf_structure_bitness(info):
+""" def get_inf_structure_bitness(info):
     bits = 16
     if info.is_64bit():
         bits = 64
     elif info.is_32bit():
         bits = 32
-    return bits
+    return bits """
 
 
 def get_arch_info():
-    info = idaapi.get_inf_structure()
-    proc = info.procName.lower()
-    bits = get_inf_structure_bitness(info)
+    #info = idaapi.get_inf_structure()
+    proc = ida_ida.inf_get_procname().lower()
+    bits = ida_ida.inf_get_app_bitness()
     instruction_set = None
     instruction_mode = None
 
@@ -113,64 +117,54 @@ class mkYARAPlugin(idaapi.plugin_t):
     dialog = None
 
     def init(self):
-        loose_yara_action = idaapi.action_desc_t(
-            'mkYARA:generate_loose_yara',   # The action name. This acts like an ID and must be unique
-            'Generate Loose Yara Rule ',  # The action text.
-            generic_handler(lambda: self.generate_yara_rule("loose")),   # The action handler.
-            None,      # Optional: the action shortcut
-            'Generate loose yara rule',  # Optional: the action tooltip (available in menus/toolbar)
-            199  # Optional: the action icon (shows when in menus/toolbars)
-        )
+        actions = [
+            ('mkYARA:generate_loose_yara', 'Generate Loose Yara Rule', 
+             lambda: self.generate_yara_rule("loose"), None, 'Generate loose yara rule'),
+            ('mkYARA:generate_normal_yara', 'Generate Normal Yara Rule',
+             lambda: self.generate_yara_rule("normal"), 'Ctrl+Y', 'Generate normal yara rule'),
+            ('mkYARA:generate_strict_yara', 'Generate Strict Yara Rule',
+             lambda: self.generate_yara_rule("strict"), None, 'Generate strict yara rule'),
+            ('mkYARA:generate_data_yara', 'Generate Data Yara Rule',
+             lambda: self.generate_yara_rule("normal", is_data=True), None, 'Generate data yara rule')
+        ]
 
-        normal_yara_action = idaapi.action_desc_t(
-            'mkYARA:generate_normal_yara',   # The action name. This acts like an ID and must be unique
-            'Generate Normal Yara Rule ',  # The action text.
-            generic_handler(lambda: self.generate_yara_rule("normal")),   # The action handler.
-            'Ctrl+Y',      # Optional: the action shortcut
-            'Generate normal yara rule',  # Optional: the action tooltip (available in menus/toolbar)
-            199  # Optional: the action icon (shows when in menus/toolbars)
-        )
+        for action_id, text, handler, shortcut, tooltip in actions:
+            action = idaapi.action_desc_t(
+                action_id,
+                text,
+                generic_handler(handler),
+                shortcut,
+                tooltip,
+                199
+            )
+            idaapi.register_action(action)
 
-        strict_yara_action = idaapi.action_desc_t(
-            'mkYARA:generate_strict_yara',   # The action name. This acts like an ID and must be unique
-            'Generate Strict Yara Rule ',  # The action text.
-            generic_handler(lambda: self.generate_yara_rule("strict")),   # The action handler.
-            None,      # Optional: the action shortcut
-            'Generate strict yara rule',  # Optional: the action tooltip (available in menus/toolbar)
-            199  # Optional: the action icon (shows when in menus/toolbars)
-        )
-
-        data_yara_action = idaapi.action_desc_t(
-            'mkYARA:generate_data_yara',   # The action name. This acts like an ID and must be unique
-            'Generate Data Yara Rule ',  # The action text.
-            generic_handler(lambda: self.generate_yara_rule("normal", is_data=True)),   # The action handler.
-            None,      # Optional: the action shortcut
-            'Generate data yara rule',  # Optional: the action tooltip (available in menus/toolbar)
-            199  # Optional: the action icon (shows when in menus/toolbars)
-        )
-
-        idaapi.register_action(loose_yara_action)
-        idaapi.register_action(normal_yara_action)
-        idaapi.register_action(strict_yara_action)
-        idaapi.register_action(data_yara_action)
         self.ui_hooks = mkYARAUIHooks()
         self.ui_hooks.hook()
         print('mkYARA :: Plugin Started')
         return idaapi.PLUGIN_KEEP
 
     def generate_yara_rule(self, mode, is_data=False):
-        start, end = get_selection()
-        size = end - start
-        data = idaapi.get_bytes(start, size)
-        ins_set, ins_mode = get_arch_info()
-        yr_gen = YaraGenerator(mode, ins_set, ins_mode)
-        yr_gen.add_chunk(data, offset=start, is_data=is_data)
-        rule_obj = yr_gen.generate_rule()
-        file_hash = get_input_file_hash()
-        rule_obj.metas["hash"] = "\"{}\"".format(file_hash)
-        rule = rule_obj.get_rule_string()
-        self.dialog = YaraRuleDialog(None, start, end, rule)
-        self.dialog.show()
+        try:
+            start, end = get_selection()
+            size = end - start
+            data = ida_bytes.get_bytes(start, size)
+            if not data:
+                raise RuntimeError("Failed to read bytes from IDA database")
+                
+            ins_set, ins_mode = get_arch_info()
+            yr_gen = YaraGenerator(mode, ins_set, ins_mode)
+            yr_gen.add_chunk(data, offset=start, is_data=is_data)
+            rule_obj = yr_gen.generate_rule()
+            file_hash = get_input_file_hash()
+            rule_obj.metas["hash"] = f"\"{file_hash}\""
+            rule = rule_obj.get_rule_string()
+            
+            self.dialog = YaraRuleDialog(None, start, end, rule)
+            self.dialog.show()
+            
+        except Exception as e:
+            ida_kernwin.warning(f"Failed to generate YARA rule: {str(e)}")
 
     def term(self):
         self.ui_hooks.unhook()
